@@ -89,10 +89,8 @@ installation.
 - Touchscreen input is available, but still needs wider testing.
 - The original updater UI can display a failure even when its relevant writes
   have completed. Close and boot normally afterward upon "MAIN update failue".
-- A newly built runtime **may fail on its first boot**: its settings partition
-  and other unprovisioned NAND regions start erased. This is separate from the
-  occasional one-off hardware-emulation glitches below.
-- Pioneer app can occasionally reach a black screen during boot.
+- Occasional random DirectFB SIGILL errors can cause a black screen on cold
+  boot. The cause is under investigation; restart the emulator if this happens.
 - Audio can crackle because the original audio stack has tight real-time timing
   requirements.
 - Hardware mixer FX and channel-volume controls are not implemented. They were
@@ -105,7 +103,8 @@ installation.
 
 ## rekordbox Link
 
-Link is opt-in in XZemu Setup and requires the admin launch. It connects the
+ProLink works with rekordbox, with some quirks. It is opt-in in XZemu Setup
+and requires the admin launch. It connects the
 emulated player to the Mac's default network interface; turn off a physical
 player using the same deck numbers before connecting. The selected interface
 can be overridden with `XDJXZ_LINK_IFACE` when launching from Terminal.
