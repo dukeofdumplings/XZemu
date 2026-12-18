@@ -184,11 +184,21 @@ static bool macronix_virtual_chip_aux_header_matches(
     const IMX6MacronixNANDVirtualChip *chip,
     const uint8_t header[MACRONIX_AUX_HEADER_BYTES])
 {
+    /*
+     * st_dev is a mount identity, not a stable identity for a file on macOS:
+     * it can change after the same APFS volume is remounted.  The auxiliary
+     * record is paired with the main file, so retain the size, inode and
+     * nanosecond mtime checks (and all aux contents) but do not turn that
+     * host-only mount transition into a false NAND-media mismatch.
+     *
+     * Migration's virtual-chip snapshot identity intentionally remains
+     * stricter; it describes one live QEMU instance rather than reopening a
+     * persistent runtime after a host remount.
+     */
     return !memcmp(header, MACRONIX_AUX_MAGIC, 8) &&
            ldl_le_p(header + 8) == MACRONIX_AUX_VERSION &&
            ldl_le_p(header + 12) == IMX6_MACRONIX_PAGE_COUNT &&
            ldq_le_p(header + 16) == chip->host_size &&
-           ldq_le_p(header + 24) == chip->host_device &&
            ldq_le_p(header + 32) == chip->host_inode &&
            (int64_t)ldq_le_p(header + 40) == chip->host_mtime_sec &&
            (int64_t)ldq_le_p(header + 48) == chip->host_mtime_nsec;

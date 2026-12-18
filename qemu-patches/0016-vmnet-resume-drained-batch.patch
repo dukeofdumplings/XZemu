@@ -1,0 +1,21 @@
+From: XZemu <xzemu@local>
+Subject: [PATCH] net/vmnet: resume reading after a queued batch drains
+
+When the guest temporarily cannot receive, vmnet waits for the queued
+packet's completion.  If completing that packet drains the vmnet batch,
+schedule the read bottom half so packets already waiting in vmnet are not
+stranded.  If a packet is still queued, its completion will resume the batch.
+
+--- a/net/vmnet-common.m
++++ b/net/vmnet-common.m
+@@ -238,8 +238,8 @@ static void vmnet_send_completed(NetClientState *nc, ssize_t len)
+     /* Complete sending packets left in VmnetState buffers */
+     vmnet_write_packets_to_qemu(s);
+ 
+-    /* And read new ones from vmnet if VmnetState buffer is ready */
+-    if (s->packets_send_current_pos < s->packets_send_end_pos) {
++    /* XZemu vmnet resume after a drained batch. */
++    if (s->packets_send_current_pos == s->packets_send_end_pos) {
+         qemu_bh_schedule(s->send_bh);
+     }
+ }

@@ -1,0 +1,49 @@
+From: XZemu <xzemu@local>
+Subject: [PATCH] cocoa: deliver initial absolute-pointer press and retain cursor
+
+An absolute QEMU input device is a tablet/touchscreen, not a relative guest
+mouse.  The Cocoa frontend used to ignore the initial mouse-down until a
+mouse-up grabbed the view, and `grabMouse` hid the macOS cursor.  That makes a
+native touchscreen model look inert on first interaction and provides no
+visible pointing feedback.
+
+Keep ordinary relative-mouse capture unchanged.  For absolute input, begin
+delivery at mouse-down and leave the host cursor visible while coordinates are
+mapped normally through QEMU's absolute input path.
+
+---
+ ui/cocoa.m | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 5a9fda3d57..af4f9563cd 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -1007,4 +1007,9 @@ - (void) mouseMoved:(NSEvent *)event
+ - (void) mouseDown:(NSEvent *)event
+ {
++    if (!isMouseGrabbed) {
++        /* XDJ-XZ Cocoa absolute touchscreen handling. */
++        /* An absolute device needs its first press, not just its release. */
++        [self grabMouse];
++    }
+     [self handleMouseEvent:event button:INPUT_BUTTON_LEFT down:true];
+ }
+@@ -1064,8 +1068,15 @@ - (void) grabMouse
+     if (qemu_name)
+         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+     else
+         [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
+-    [self hideCursor];
+-    CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
++
++    if (isAbsoluteEnabled) {
++        /* Touch/tablet input follows the host pointer and remains visible. */
++        [self unhideCursor];
++        CGAssociateMouseAndMouseCursorPosition(TRUE);
++    } else {
++        [self hideCursor];
++        CGAssociateMouseAndMouseCursorPosition(FALSE);
++    }
+     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
+ }

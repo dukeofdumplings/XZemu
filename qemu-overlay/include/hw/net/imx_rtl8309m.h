@@ -86,6 +86,7 @@ void imx_rtl8309m_learn_frame(IMXRTL8309MState *s, const uint8_t *frame,
 
 /* Called after the guest FEC has been realized. */
 void imx_rtl8309m_attach_fec(IMXRTL8309MState *s, IMXFECState *fec);
+void imx_rtl8309m_flush_queued_packets(IMXRTL8309MState *s);
 /* Guest FEC TX enters the switch at the CPU/host port. */
 void imx_rtl8309m_receive_from_host(IMXRTL8309MState *s,
                                     const uint8_t *frame, size_t length);

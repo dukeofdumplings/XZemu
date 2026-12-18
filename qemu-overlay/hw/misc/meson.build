@@ -77,6 +77,7 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files(
   'imx6_xz_mixer_diag.c',
   'imx6_xz_jog_diag.c',
   'imx6_tusb4020bi.c',
+  'imx6_tsc2007.c',
   'imx6_macronix_nand.c',
   'imx6_src.c',
   'imx6ul_ccm.c',

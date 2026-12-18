@@ -39,6 +39,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IMXFECState, IMX_FEC)
 
 /* Switch-facing receive path used only by the opt-in XDJ RTL8309M model. */
 bool imx_fec_can_receive_from_switch(IMXFECState *s);
+bool imx_fec_accepts_frame(IMXFECState *s, const uint8_t *buf, size_t len);
 ssize_t imx_fec_receive_from_switch(IMXFECState *s, const uint8_t *buf,
                                     size_t len);
 

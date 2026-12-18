@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 from pathlib import Path
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zlib
 
@@ -24,10 +27,12 @@ ENV_BYTES = 0x00100000
 KERNEL_OFFSET = 0x00500000
 ROOTFS_OFFSET = 0x01900000
 SETTINGS_OFFSET = 0x03700000
+PDJ_OFFSET = 0x04100000
 BOOT_BYTES = 0x00300000
 KERNEL_BYTES = 0x00A00000
 ROOTFS_BYTES = 0x01E00000
 SETTINGS_BYTES = 0x00A00000
+PDJ_BYTES = 0x00800000
 RECOVERY_MEDIA_BYTES = 80 * 1024 * 1024
 FAT_SECTOR_BYTES = 512
 EXPECTED_UPD_SHA256 = "be0d8709cc859774f8a5785fa702ae909a3c78896ea95982935a2965376dc0a5"
@@ -41,6 +46,9 @@ MEMBERS = {
     "/images/settings.tar.gz": "settings.tar.gz",
     "/images/fw_env.txt": "fw_env.txt",
 }
+SOFTWARE_DFBARGS = "system=fbdev,fbdev=/dev/fb0,no-hardware,disable-module=gal,vsync-none"
+PDJ_APL_START = "pdj/apl_start"
+PDJ_XZEMU_MARKER = "# XZemu software DirectFB baseline"
 
 
 def digest(path: Path) -> str:
@@ -49,6 +57,36 @@ def digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             hasher.update(block)
     return hasher.hexdigest()
+
+
+def build_xzemu_pdj_archive(source: Path, target: Path) -> None:
+    """Create the provision-only PDJ archive with XZemu's software baseline."""
+    patched = False
+    with tarfile.open(source, "r:gz") as input_archive:
+        with tarfile.open(target, "w:gz") as output_archive:
+            for member in input_archive.getmembers():
+                payload = input_archive.extractfile(member) if member.isfile() else None
+                if member.name != PDJ_APL_START:
+                    output_archive.addfile(member, payload)
+                    continue
+                if payload is None:
+                    raise ValueError("PDJ apl_start is not a regular file")
+                original = payload.read().decode("utf-8", errors="strict")
+                launch = 'echo "### Application Start!! ###"'
+                if PDJ_XZEMU_MARKER in original:
+                    raise ValueError("PDJ apl_start already carries an XZemu override")
+                if launch not in original:
+                    raise ValueError("PDJ apl_start lacks the RBP launch marker")
+                replacement = (f"{PDJ_XZEMU_MARKER}; GAL remains opt-in.\n"
+                               f'export DFBARGS="{SOFTWARE_DFBARGS}"\n\n'
+                               f"{launch}")
+                data = original.replace(launch, replacement, 1).encode("utf-8")
+                patched_member = copy.copy(member)
+                patched_member.size = len(data)
+                output_archive.addfile(patched_member, io.BytesIO(data))
+                patched = True
+    if not patched:
+        raise ValueError("PDJ archive lacks pdj/apl_start")
 
 
 def decrypt(data: bytes, key: bytes) -> bytes:
@@ -407,8 +445,9 @@ def verified_settings_seed(source: Path) -> Path:
     return source
 
 
-def initialize_image(output: Path, files: dict[str, Path], *, display_bootstrap: bool,
-                     recovery_boot: bool, settings_seed: Path | None) -> None:
+def initialize_image(output: Path, files: dict[str, Path], *, pdj_seed: Path,
+                     display_bootstrap: bool, recovery_boot: bool,
+                     settings_seed: Path | None) -> None:
     with output.open("xb") as stream:
         block = b"\xff" * (1024 * 1024)
         for _ in range(CHIP_BYTES // len(block)):
@@ -416,6 +455,10 @@ def initialize_image(output: Path, files: dict[str, Path], *, display_bootstrap:
     copy_at(output, files["u-boot.bin.nand"], 0, BOOT_BYTES)
     copy_at(output, files["uImage"], KERNEL_OFFSET, KERNEL_BYTES)
     copy_at(output, files["rootfs.cramfs"], ROOTFS_OFFSET, ROOTFS_BYTES)
+    # Pioneer /init reads the first 3 MiB of MTD7 directly as pdj.tar.gz;
+    # it is not a UBI volume.  Keep the whole partition erased after the
+    # archive, exactly as the updater's raw NAND payload contract permits.
+    copy_at(output, pdj_seed, PDJ_OFFSET, PDJ_BYTES)
     if settings_seed:
         copy_at(output, settings_seed, SETTINGS_OFFSET, SETTINGS_BYTES)
     with output.open("r+b") as stream:
@@ -445,20 +488,35 @@ def main() -> int:
     firmware.mkdir(parents=True, exist_ok=False)
     try:
         files = extract(args.upd, args.key, firmware)
+        xzemu_pdj = firmware / "pdj-xzemu.tar.gz"
+        build_xzemu_pdj_archive(files["pdj.tar.gz"], xzemu_pdj)
         settings_seed = (verified_settings_seed(args.settings_seed)
                          if args.settings_seed else None)
-        initialize_image(image, files, display_bootstrap=args.display_bootstrap == "on",
+        initialize_image(image, files, pdj_seed=xzemu_pdj,
+                         display_bootstrap=args.display_bootstrap == "on",
                          recovery_boot=True, settings_seed=settings_seed)
         media = build_recovery_media(args.upd, recovery_media)
         result = {
             "schema": "xdj-xz-release-bootstrap/1",
             "nand": {"path": str(image), "bytes": image.stat().st_size, "sha256": digest(image)},
             "firmware": {name: {"bytes": path.stat().st_size, "sha256": digest(path)} for name, path in files.items()},
+            "seeded_partitions": {
+                "mtd7-pdj": {
+                    "layout": "raw pdj.tar.gz at MTD7 offset; Pioneer /init reads 0x300000 bytes",
+                    "archive": {"bytes": xzemu_pdj.stat().st_size,
+                                "sha256": digest(xzemu_pdj)},
+                    "override": {
+                        "member": "pdj/apl_start",
+                        "kind": "XZEMU_SOFTWARE_DIRECTFB_BASELINE",
+                        "dfbargs": SOFTWARE_DFBARGS,
+                    },
+                },
+            },
             "settings_seed": ({"bytes": settings_seed.stat().st_size,
                                "sha256": digest(settings_seed)}
                               if settings_seed else None),
             "recovery_media": media,
-            "pending_guest_provisioning": ["pdj", "gui"],
+            "pending_guest_provisioning": ["settings", "gui"],
             "display_bootstrap": args.display_bootstrap == "on",
             "boot_type": "update",
         }

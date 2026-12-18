@@ -38,11 +38,29 @@ rsync -a --checksum "$ROOT/qemu-overlay/" "$SOURCE/"
 
 # Preserve the source-level ARM MTTCG correction as a small patch instead of
 # carrying the whole upstream target/arm helper in the device overlay.
-ARM_MTTCP_PATCH="$ROOT/qemu-patches/0012-arm-sev-wfe-mttcg-wakeup.patch"
-if ! grep -q 'upstream ARM MTTCG lost-WFE-wakeup fix' \
-        "$SOURCE/target/arm/tcg/op_helper.c"; then
-    patch --batch -d "$SOURCE" -p1 < "$ARM_MTTCP_PATCH"
-fi
+apply_source_patch() {
+    local marker=$1 target=$2 patch_file=$3
+
+    if ! grep -q "$marker" "$SOURCE/$target"; then
+        patch --batch -d "$SOURCE" -p1 < "$patch_file"
+    fi
+}
+
+apply_source_patch 'upstream ARM MTTCG lost-WFE-wakeup fix' \
+    target/arm/tcg/op_helper.c \
+    "$ROOT/qemu-patches/0012-arm-sev-wfe-mttcg-wakeup.patch"
+apply_source_patch 'poll(2) only accepts complete milliseconds on Darwin' \
+    util/qemu-timer.c \
+    "$ROOT/qemu-patches/0013-darwin-submillisecond-poll.patch"
+apply_source_patch 'ChipIdea/TDI-specific async scheduling state' \
+    hw/usb/hcd-ehci.h \
+    "$ROOT/qemu-patches/0014-chipidea-ehci-async-microframe.patch"
+apply_source_patch 'XDJ-XZ Cocoa absolute touchscreen handling' \
+    ui/cocoa.m \
+    "$ROOT/qemu-patches/0015-cocoa-absolute-pointer-touch.patch"
+apply_source_patch 'XZemu vmnet resume after a drained batch' \
+    net/vmnet-common.m \
+    "$ROOT/qemu-patches/0016-vmnet-resume-drained-batch.patch"
 
 if [[ ! -f "$OUTPUT/build.ninja" ]]; then
     mkdir -p "$OUTPUT"

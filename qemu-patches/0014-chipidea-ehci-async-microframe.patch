@@ -1,0 +1,84 @@
+From: XZemu <xzemu@local>
+Subject: [PATCH] usb: let ChipIdea pick up busy async qTDs per microframe
+
+The i.MX6 ChipIdea controller is a TDI-style EHCI implementation.  Preserve
+its speed/SOF register semantics and, while async work is actually executing,
+re-poll for at most five milliseconds at the EHCI microframe cadence.  qTD
+links are ordinary guest memory writes, so a whole-frame backoff can add about
+one millisecond to each USB mass-storage stage.
+
+The bounded busy deadline is intentionally transient across migration: after a
+load, the next legitimate async operation re-establishes it.  Reset clears it.
+No hub topology, VBUS, or non-ChipIdea EHCI behavior changes here.
+
+--- a/hw/usb/hcd-ehci.h
++++ b/hw/usb/hcd-ehci.h
+@@ -301,7 +301,10 @@ struct EHCIState {
+ 
+     uint64_t last_run_ns;
+     uint32_t async_stepdown;
++    /* ChipIdea/TDI-specific async scheduling state. */
++    int64_t tdi_busy_until;
+     uint32_t periodic_sched_active;
+     bool int_req_by_async;
++    bool tdi;
+     VMChangeStateEntry *vmstate;
+ };
+@@ -358,6 +362,7 @@ struct SysBusEHCIClass {
+     uint16_t opregbase;
+     uint16_t portscbase;
+     uint16_t portnr;
++    bool tdi;
+ };
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(FUSBH200EHCIState, FUSBH200_EHCI)
+--- a/hw/usb/hcd-ehci-sysbus.c
++++ b/hw/usb/hcd-ehci-sysbus.c
+@@ -62,6 +62,7 @@ static void ehci_sysbus_init(Object *obj)
+     s->opregbase = sec->opregbase;
+     s->portscbase = sec->portscbase;
+     s->portnr = sec->portnr;
++    s->tdi = sec->tdi;
+     s->as = &address_space_memory;
+ 
+     usb_ehci_init(s, DEVICE(obj));
+--- a/hw/usb/chipidea.c
++++ b/hw/usb/chipidea.c
+@@ -156,6 +156,7 @@ static void chipidea_class_init(ObjectClass *klass, const void *data)
+     sec->capsbase   = 0x100;
+     sec->opregbase  = 0x140;
+     sec->portnr     = 1;
++    sec->tdi        = true;
+ 
+     set_bit(DEVICE_CATEGORY_USB, dc->categories);
+     dc->desc = "Chipidea USB Module";
+--- a/hw/usb/hcd-ehci.c
++++ b/hw/usb/hcd-ehci.c
+@@ -880,6 +880,7 @@ void ehci_reset(void *opaque)
+     ehci_update_irq(s);
+ 
+     s->astate = EST_INACTIVE;
++    s->tdi_busy_until = 0;
+     s->pstate = EST_INACTIVE;
+ 
+     for (i = 0; i < EHCI_PORTS; i++) {
+@@ -2271,6 +2283,10 @@ static void ehci_work_bh(void *opaque)
+     if (ehci_async_enabled(ehci) || ehci->astate != EST_INACTIVE) {
+         need_timer++;
+         ehci_advance_async_state(ehci);
++        if (ehci->tdi && ehci->async_stepdown == 0) {
++            /* Guest qTD links become visible without a full-frame delay. */
++            ehci->tdi_busy_until = t_now + 5 * FRAME_TIMER_NS;
++        }
+     }
+ 
+     ehci_commit_irq(ehci);
+@@ -2284,6 +2300,8 @@ static void ehci_work_bh(void *opaque)
+             expire_time = t_now +
+                 NANOSECONDS_PER_SECOND / (FRAME_TIMER_FREQ * 4);
+             ehci->int_req_by_async = false;
++        } else if (ehci->tdi && t_now < ehci->tdi_busy_until) {
++            expire_time = t_now + UFRAME_TIMER_NS;
+         } else {
+             expire_time = t_now
+                 + (NANOSECONDS_PER_SECOND * (ehci->async_stepdown + 1) /

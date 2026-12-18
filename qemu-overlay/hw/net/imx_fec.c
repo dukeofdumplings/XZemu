@@ -550,6 +550,9 @@ static void imx_eth_enable_rx(IMXFECState *s, bool flush)
         trace_imx_eth_rx_bd_full();
     } else if (flush) {
         qemu_flush_queued_packets(qemu_get_queue(s->nic));
+        if (s->rtl8309m && imx_rtl8309m_dataplane_enabled(s->rtl8309m)) {
+            imx_rtl8309m_flush_queued_packets(s->rtl8309m);
+        }
     }
 }
 
@@ -895,7 +898,7 @@ static void imx_eth_write(void *opaque, hwaddr offset, uint64_t value,
     case ENET_IALR:
     case ENET_GAUR:
     case ENET_GALR:
-        /* TODO: implement MAC hash filtering.  */
+        s->regs[index] = value;
         break;
     case ENET_TFWR:
         if (s->is_fec) {
@@ -967,6 +970,41 @@ static bool imx_eth_can_receive(NetClientState *nc)
 bool imx_fec_can_receive_from_switch(IMXFECState *s)
 {
     return imx_eth_can_receive(qemu_get_queue(s->nic));
+}
+
+/* ENET destination-address filtering; hash order matches Pioneer fec.c. */
+bool imx_fec_accepts_frame(IMXFECState *s, const uint8_t *buf, size_t len)
+{
+    uint32_t crc = UINT32_MAX;
+    uint32_t filter;
+    unsigned i, bit, hash;
+    static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+    if (len < 6 || !(s->regs[ENET_ECR] & ENET_ECR_ETHEREN)) {
+        return false;
+    }
+    if (s->regs[ENET_RCR] & 0x8) { /* PROM */
+        return true;
+    }
+    if (!memcmp(buf, broadcast, sizeof(broadcast))) {
+        return !(s->regs[ENET_RCR] & 0x10); /* BC_REJ */
+    }
+    if (!(buf[0] & 1) && !memcmp(buf, s->conf.macaddr.a, 6)) {
+        return true;
+    }
+    for (i = 0; i < 6; i++) {
+        uint8_t data = buf[i];
+        for (bit = 0; bit < 8; bit++, data >>= 1) {
+            crc = (crc >> 1) ^ (((crc ^ data) & 1) ? 0xedb88320 : 0);
+        }
+    }
+    hash = crc >> 26;
+    if (buf[0] & 1) {
+        filter = s->regs[hash >= 32 ? ENET_GAUR : ENET_GALR];
+    } else {
+        filter = s->regs[hash >= 32 ? ENET_IAUR : ENET_IALR];
+    }
+    return (filter & (1U << (hash & 31))) != 0;
 }
 
 static ssize_t imx_fec_receive(NetClientState *nc, const uint8_t *buf,
@@ -1197,6 +1235,10 @@ static ssize_t imx_eth_receive(NetClientState *nc, const uint8_t *buf,
         /* The controlled QEMU backend is the first external switch port. */
         imx_rtl8309m_learn_frame(s->rtl8309m, buf, len,
                                  IMX_RTL8309M_FIRST_EXTERNAL_PORT);
+    }
+
+    if (!imx_fec_accepts_frame(s, buf, len)) {
+        return len;
     }
 
     if (!s->is_fec && (s->regs[ENET_ECR] & ENET_ECR_EN1588)) {

@@ -86,8 +86,7 @@ installation.
   physical USB attachment in admin mode can freeze an emulated run.
 - The original Galcore GPU path is not complete. Use the launcher’s GPU-bypass
   option, which creates the currently required IPU-display bootstrap.
-- Touchscreen emulation is not implemented; it is not needed for most current
-  XDJ-XZ workflows.
+- Touchscreen input is available, but still needs wider testing.
 - The original updater UI can display a failure even when its relevant writes
   have completed. Close and boot normally afterward upon "MAIN update failue".
 - A newly built runtime **may fail on its first boot**: its settings partition
@@ -103,6 +102,17 @@ installation.
 - Do not put emulator too deep in the folders. There is a launch string depth
   restrictions that may cause problems. Somewhere within documents or desktop
   is totally fine.
+
+## rekordbox Link
+
+Link is opt-in in XZemu Setup and requires the admin launch. It connects the
+emulated player to the Mac's default network interface; turn off a physical
+player using the same deck numbers before connecting. The selected interface
+can be overridden with `XDJXZ_LINK_IFACE` when launching from Terminal.
+
+Some rekordbox versions can crash if macOS has an inactive Wi-Fi service with
+no hardware address. Setup warns about that condition before a Link launch.
+Link startup and discovery can still be intermittent.
 
 ## Platform status
 

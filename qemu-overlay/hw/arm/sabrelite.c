@@ -18,6 +18,7 @@
 #include "hw/misc/imx6_xz_mixer_diag.h"
 #include "hw/misc/imx6_xz_jog_diag.h"
 #include "hw/misc/imx6_tusb4020bi.h"
+#include "hw/misc/imx6_tsc2007.h"
 #include "hw/ssi/imx_spi.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/core/boards.h"
@@ -39,6 +40,7 @@ struct SabreliteMachineState {
     bool xz_jog_trace_diagnostic_enable;
     char *xz_usb_overcurrent_mode;
     bool xz_tusb4020bi;
+    bool xz_tsc2007;
     bool xz_rtl8309m;
     bool xz_rtl8309m_trace;
     IMX6XZMixerDiagState *xz_mixer;
@@ -315,6 +317,17 @@ static void sabrelite_set_xz_tusb4020bi(Object *obj, bool value,
     SABRELITE_MACHINE(obj)->xz_tusb4020bi = value;
 }
 
+static bool sabrelite_get_xz_tsc2007(Object *obj, Error **errp)
+{
+    return SABRELITE_MACHINE(obj)->xz_tsc2007;
+}
+
+static void sabrelite_set_xz_tsc2007(Object *obj, bool value,
+                                      Error **errp)
+{
+    SABRELITE_MACHINE(obj)->xz_tsc2007 = value;
+}
+
 static bool sabrelite_get_xz_rtl8309m(Object *obj, Error **errp)
 {
     return SABRELITE_MACHINE(obj)->xz_rtl8309m;
@@ -378,6 +391,16 @@ static void sabrelite_init(MachineState *machine)
         /* Pioneer’s setup_usbhub_4ch.sh talks to I2C1 / Linux i2c-0. */
         i2c_slave_create_simple(s->soc.i2c[0].bus,
                                 TYPE_IMX6_XDJ_TUSB4020BI, 0x44);
+    }
+    if (s->xz_tsc2007) {
+        I2CSlave *touch;
+
+        /* Pioneer XDJ-XZ: I2C3/Linux i2c-2, 7-bit 0x48, PENIRQ GPIO4_14. */
+        touch = i2c_slave_create_simple(s->soc.i2c[2].bus,
+                                        TYPE_IMX6_XDJ_TSC2007, 0x48);
+        qdev_connect_gpio_out_named(DEVICE(touch), "penirq", 0,
+            qdev_get_gpio_in(DEVICE(&s->soc.gpio[3]), 14));
+        imx6_xdj_tsc2007_drive_penirq(IMX6_XDJ_TSC2007(touch));
     }
 
     /* GPIO4_IO30 (126) and GPIO7_IO12 (204), external USB-A OC inputs. */
@@ -551,6 +574,13 @@ static void sabrelite_machine_instance_init(Object *obj)
         "Attach the XDJ-XZ TUSB4020BI SMBus configuration target to I2C1. "
         "The separately requested xdj-tusb4020bi USB device provides its "
         "upstream/downstream USB topology.");
+
+    object_property_add_bool(obj, "xz-tsc2007", sabrelite_get_xz_tsc2007,
+                             sabrelite_set_xz_tsc2007);
+    object_property_set_description(obj, "xz-tsc2007",
+        "Attach the opt-in XDJ-XZ TSC2007 on I2C3 address 0x48 and route "
+        "native QEMU absolute-pointer input through Pioneer's touchscreen "
+        "driver. Disabled by default.");
 
     object_property_add_bool(obj, "xz-rtl8309m",
                              sabrelite_get_xz_rtl8309m,

@@ -22,6 +22,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from urllib.parse import unquote, urlparse
 
+from link_preflight import unavailable_wifi_services
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_PYTHON = ROOT / ".venv/bin/python3"
@@ -125,6 +127,7 @@ class Prelauncher(tk.Tk):
         self.runtime = tk.StringVar(value=str(initial_runtime))
         self.display_bootstrap = tk.BooleanVar(value=True)
         self.show_serial_boot = tk.BooleanVar(value=False)
+        self.link_host = tk.BooleanVar(value=False)
         self.runtime_state = tk.StringVar()
         self.status = tk.StringVar(value="Choose a runtime to boot, or build one from the updater.")
         self._build()
@@ -153,9 +156,12 @@ class Prelauncher(tk.Tk):
         ttk.Checkbutton(root, text="Bypass hardware GPU acceleration (currently required)",
                         variable=self.display_bootstrap).grid(
                             row=5, column=0, columnspan=3, sticky="w", pady=(5, 2))
-        ttk.Checkbutton(root, text="Show serial boot console",
-                        variable=self.show_serial_boot).grid(
-                            row=6, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        launch_options = ttk.Frame(root)
+        launch_options.grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 2))
+        ttk.Checkbutton(launch_options, text="Show serial boot console",
+                        variable=self.show_serial_boot).pack(side="left", padx=(0, 20))
+        ttk.Checkbutton(launch_options, text="Experimental rekordbox Link network (admin)",
+                        variable=self.link_host).pack(side="left")
         self.create_button = ttk.Button(root, text="Build recovery runtime", command=self._create)
         self.create_button.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         self.recovery_button = ttk.Button(root, text="Run updater and install firmware",
@@ -255,8 +261,11 @@ class Prelauncher(tk.Tk):
             recovery_ready = self._recovery_runtime()
             self.runtime_state.set("Ready (GPU bypass available)" if bootstrap else "Ready")
             self.create_button.state(["!disabled"])
+            # A newly built runtime is deliberately recovery-only.  Normal
+            # startup becomes available once the updater/finalizer has made
+            # its filesystem state coherent and written ready.json.
             for button in (self.normal_button, self.admin_button):
-                button.state(["!disabled"])
+                button.state(["disabled"])
             self.recovery_button.state(["!disabled"] if recovery_ready else ["disabled"])
         else:
             self.runtime_state.set("Select an existing runtime, or choose an empty folder and build one.")
@@ -371,20 +380,36 @@ class Prelauncher(tk.Tk):
             messagebox.showerror("XZemu setup", "Build or select a recovery-ready runtime first.")
             return
         if mode == "normal":
-            launcher, arguments = "./BIN/boot-normal.sh", ""
+            launcher = "./BIN/boot-admin.sh" if self.link_host.get() else "./BIN/boot-normal.sh"
+            arguments = ""
         elif mode == "admin":
             launcher, arguments = "./BIN/boot-admin.sh", ""
         elif mode == "recovery":
             launcher, arguments = "./BIN/boot-recovery.sh", ""
         else:
             raise ValueError(mode)
+        if self.link_host.get() and mode != "recovery":
+            try:
+                unavailable = unavailable_wifi_services()
+            except OSError as error:
+                messagebox.showwarning("Link network check", f"Could not check network services: {error}")
+            else:
+                if unavailable and not messagebox.askokcancel(
+                    "rekordbox may crash",
+                    "rekordbox may crash when an inactive Wi-Fi service has no hardware address. "
+                    f"Affected service: {', '.join(unavailable)}.\n\n"
+                    "Fix the Mac network service before using Link, or continue at your own risk.",
+                ):
+                    return
         if self.show_serial_boot.get():
             arguments += " --show-serial"
+        if self.link_host.get() and mode != "recovery":
+            arguments += " --link-host"
         # Retain a manually selected complete runtime too.  Without this the
         # next Setup launch points at a newly timestamped empty directory.
         write_settings({"upd": self.upd.get(), "key": self.key.get(),
                         "runtime": str(runtime)})
-        command = (f"cd {shlex.quote(str(ROOT))} && {launcher} --runtime "
+        command = (f"cd {shlex.quote(str(ROOT))} && XDJXZ_TSC2007=on {launcher} --runtime "
                    f"{shlex.quote(str(runtime))}{arguments}")
         subprocess.run(["osascript", "-e", f'tell application "Terminal" to do script {json.dumps(command)}'],
                        check=True)

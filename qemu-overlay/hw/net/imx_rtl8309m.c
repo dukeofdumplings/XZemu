@@ -223,9 +223,8 @@ static void imx_rtl8309m_send_external(IMXRTL8309MState *s,
         return;
     }
     nc = qemu_get_queue(s->external_nic[index]);
-    if (qemu_can_send_packet(nc)) {
-        qemu_send_packet(nc, frame, length);
-    }
+    /* Send through the QEMU network backend. */
+    qemu_send_packet(nc, frame, length);
 }
 
 static void imx_rtl8309m_forward_external(IMXRTL8309MState *s,
@@ -238,6 +237,10 @@ static void imx_rtl8309m_forward_external(IMXRTL8309MState *s,
 
     if (length >= 6 && !(frame[0] & 1)) {
         destination = imx_rtl8309m_lut_lookup(s, frame);
+    }
+
+    if (destination == IMX_RTL8309M_HOST_PORT) {
+        return;
     }
 
     if (destination >= IMX_RTL8309M_FIRST_EXTERNAL_PORT &&
@@ -280,23 +283,42 @@ static ssize_t imx_rtl8309m_external_receive(NetClientState *nc,
     IMXRTL8309MState *s = qemu_get_nic_opaque(nc);
     unsigned port = imx_rtl8309m_external_port_number(s, nc);
     int destination = -1;
+    bool deliver_to_fec;
 
     if (length < 14 || !imx_rtl8309m_external_port_up(s, port)) {
         return -1;
     }
 
-    imx_rtl8309m_learn_frame(s, frame, length, port);
     if (!(frame[0] & 1)) {
         destination = imx_rtl8309m_lut_lookup(s, frame);
     }
 
-    if (destination < 0 || destination == IMX_RTL8309M_HOST_PORT) {
-        if (s->fec && imx_fec_can_receive_from_switch(s->fec)) {
-            imx_fec_receive_from_switch(s->fec, frame, length);
-        }
+    deliver_to_fec = (destination < 0 || destination == IMX_RTL8309M_HOST_PORT) &&
+                     s->fec && imx_fec_accepts_frame(s->fec, frame, length);
+
+    /* Return zero before forwarding anything: QEMU will retry the same
+     * frame when the FEC replenishes its receive descriptors. */
+    if (deliver_to_fec && !imx_fec_can_receive_from_switch(s->fec)) {
+        return 0;
+    }
+
+    imx_rtl8309m_learn_frame(s, frame, length, port);
+    if (deliver_to_fec) {
+        imx_fec_receive_from_switch(s->fec, frame, length);
     }
     imx_rtl8309m_forward_external(s, port, frame, length);
     return length;
+}
+
+void imx_rtl8309m_flush_queued_packets(IMXRTL8309MState *s)
+{
+    unsigned index;
+
+    for (index = 0; index < IMX_RTL8309M_EXTERNAL_PORTS; index++) {
+        if (s->external_nic[index]) {
+            qemu_flush_queued_packets(qemu_get_queue(s->external_nic[index]));
+        }
+    }
 }
 
 static void imx_rtl8309m_external_set_link(NetClientState *nc)

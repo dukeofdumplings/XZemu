@@ -12,6 +12,8 @@ import zlib
 
 ENV_OFFSET = 0x00400000
 ENV_BYTES = 0x00020000
+PDJ_OFFSET = 0x04100000
+PDJ_INIT_READ_BYTES = 0x00300000
 SUCCESS_MARKERS = (
     "### /dev/mtd5 : images/rootfs.cramfs : Success",
     "### /dev/mtd7 : images/pdj.tar.gz : Success",
@@ -28,7 +30,7 @@ CONTROLLER_FAILURE_MARKERS = (
 
 
 def rebind_bchaux(image: Path) -> None:
-    """Keep QEMU's private BCH companion bound after an ENV-only rewrite."""
+    """Keep QEMU's private BCH companion bound after a host-side NAND write."""
     sidecar = Path(str(image) + ".bchaux")
     if not sidecar.exists():
         return
@@ -91,6 +93,32 @@ def set_boot_type(image: Path, boot_type: str) -> None:
     rebind_bchaux(image)
 
 
+def install_default_pdj(runtime: Path) -> dict[str, object]:
+    """Restore XZemu's PDJ startup baseline after an authentic updater run.
+
+    Pioneer ``/init`` reads the first 3 MiB of MTD7 as a raw gzip archive;
+    this must never be represented as UBI.  The archive differs from the
+    verified updater member only by the documented process-local DirectFB
+    environment in ``pdj/apl_start``.  Rebind the private BCH companion after
+    the host-side NAND write so the next QEMU open validates its identity.
+    """
+    image = runtime / "nand.bin"
+    archive = runtime / "firmware" / "pdj-xzemu.tar.gz"
+    if not archive.is_file():
+        raise ValueError("runtime lacks the prepared XZemu PDJ archive")
+    payload = archive.read_bytes()
+    if not payload or len(payload) > PDJ_INIT_READ_BYTES:
+        raise ValueError("prepared PDJ archive does not fit Pioneer's MTD7 init read")
+    with image.open("r+b") as stream:
+        stream.seek(PDJ_OFFSET)
+        stream.write(payload)
+        stream.write(b"\xff" * (PDJ_INIT_READ_BYTES - len(payload)))
+        stream.flush()
+        os.fsync(stream.fileno())
+    rebind_bchaux(image)
+    return {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime", type=Path, required=True)
@@ -122,6 +150,7 @@ def main() -> int:
             raise SystemExit("original controller update did not complete: " +
                              "; ".join(controller_failures))
     set_boot_type(image, "normal")
+    pdj = install_default_pdj(runtime)
     ready = {
         "schema": "xdj-xz-release-runtime/1",
         "installed_by": "original Pioneer recovery updater",
@@ -130,6 +159,7 @@ def main() -> int:
         "completed_markers": [marker for marker in SUCCESS_MARKERS if marker not in missing],
         "controller_failures": controller_failures,
         "boot_type": "normal",
+        "pdj_startup_baseline": pdj,
     }
     target = runtime / ("recovery-attempt.json" if args.normal_after_recovery else "ready.json")
     target.write_text(json.dumps(ready, indent=2, sort_keys=True) + "\n", encoding="utf-8")

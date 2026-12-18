@@ -1,0 +1,38 @@
+From: XZemu <xzemu@local>
+Subject: [PATCH] util: retain sub-millisecond poll deadlines on Darwin
+
+Darwin builds do not use ppoll(), while g_poll() accepts only millisecond
+timeouts.  Keep the integer-millisecond poll, then sleep and poll once more
+for a positive fractional remainder.  This avoids rounding every USB
+microframe timer up to the next millisecond without changing Linux's ppoll()
+path or zero/infinite/integer-millisecond timeouts.
+
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -343,6 +343,26 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+     }
+ #else
++#ifdef __APPLE__
++    /*
++     * poll(2) only accepts complete milliseconds on Darwin.  Preserve the
++     * nanosecond deadline for positive fractional-ms waits without changing
++     * zero, infinite, or exact-ms behavior.  An fd event arriving during the
++     * short nanosleep is observed by the final non-blocking poll.
++     */
++    if (timeout > 0 && timeout % SCALE_MS) {
++        int ret = g_poll(fds, nfds,
++                         (gint)MIN(timeout / SCALE_MS, INT32_MAX));
++        struct timespec ts = { .tv_sec = 0, .tv_nsec = timeout % SCALE_MS };
++
++        if (ret) {
++            return ret;
++        }
++        while (nanosleep(&ts, &ts) && errno == EINTR) {
++        }
++        return g_poll(fds, nfds, 0);
++    }
++#endif
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif
+ }

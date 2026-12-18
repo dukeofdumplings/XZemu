@@ -1,14 +1,33 @@
 #!/usr/bin/env python3
-"""Relay Pioneer UART and inject the validated process-local DirectFB mode."""
+"""Relay Pioneer UART; recovery may request an initramfs handoff."""
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 import time
 from pathlib import Path
 
 DFBARGS = "system=fbdev,fbdev=/dev/fb0,no-hardware,disable-module=gal,vsync-none"
+
+
+def process_is_alive(pid: int | None) -> bool:
+    """Return whether the launcher's QEMU process still exists.
+
+    A QMP listener can briefly exist even when QEMU aborts during its early
+    device setup.  Do not keep retrying the serial socket for three minutes in
+    that case: the launcher must fail visibly and preserve the QEMU log.
+    """
+    if not pid:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def main() -> int:
@@ -18,6 +37,12 @@ def main() -> int:
                         help="append the unmodified guest UART stream to this file")
     parser.add_argument("--show", action="store_true",
                         help="mirror guest UART output to this process's console")
+    parser.add_argument("--qemu-pid", type=int,
+                        help="exit promptly if this launcher's QEMU exits before "
+                             "the serial endpoint becomes available")
+    parser.add_argument("--inject-init", action="store_true",
+                        help="at an initramfs prompt, apply the recovery-only "
+                             "DirectFB handoff and exec /init")
     args = parser.parse_args()
     deadline = time.monotonic() + 180
     channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -26,6 +51,8 @@ def main() -> int:
             channel.connect(str(args.serial))
             break
         except OSError:
+            if not process_is_alive(args.qemu_pid):
+                raise SystemExit("QEMU exited before its guest serial endpoint became available")
             if time.monotonic() >= deadline:
                 raise SystemExit("guest serial endpoint did not become available")
             time.sleep(0.1)
@@ -44,7 +71,7 @@ def main() -> int:
                 if log:
                     log.write(payload)
                 seen.extend(payload)
-                if injected or b"/ # " not in seen:
+                if not args.inject_init or injected or b"/ # " not in seen:
                     continue
                 command = f"export DFBARGS='{DFBARGS}'; exec /init\r".encode("ascii")
                 for byte in command:

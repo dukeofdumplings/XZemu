@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Guest-provision settings, PDJ, and GUI from a freshly extracted UPD."""
+"""Guest-provision UBI-backed settings and GUI from a freshly extracted UPD."""
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import select
@@ -14,7 +15,12 @@ import zlib
 
 ENV_OFFSET = 0x00400000
 ENV_SCOPE = 128 * 1024
-VOLUMES = ((6, "settings", 78), (7, "pdj", 62), (10, "gui", 313))
+# UBI reserves a geometry-dependent number of physical eraseblocks.  Do not
+# duplicate that policy here: query the allocated volume after ``ubimkvol``
+# and give mkfs.ubifs that exact number of logical eraseblocks.
+# MTD7 is deliberately absent: Pioneer /init reads it as the raw pdj.tar.gz
+# archive, while settings and GUI are genuine UBI/UBIFS partitions.
+VOLUMES = ((6, "settings"), (10, "gui"))
 REQUIRED_GLOBALS = (
     "fsl-imx6.openvg-reset-diagnostic-enable=on",
     "fsl-imx6.gc2000-diagnostic-enable=on",
@@ -66,9 +72,17 @@ def patch_rdinit(nand: Path) -> str:
     entries = payload[:end].split(b"\0") if end >= 0 else []
     original = next((entry.split(b"=", 1)[1] for entry in entries
                      if entry.startswith(b"bootargs_base=")), None)
-    if not original or b"rdinit=" in original:
-        raise ValueError("unsupported U-Boot bootargs_base")
-    set_bootargs(nand, original + b" keep_bootcon rdinit=/bin/sh")
+    if not original:
+        raise ValueError("U-Boot bootargs_base is missing")
+    suffix = b" keep_bootcon rdinit=/bin/sh"
+    if b"rdinit=" in original:
+        if not original.endswith(suffix):
+            raise ValueError("unsupported pre-existing rdinit U-Boot bootargs_base")
+        # A recovery update intentionally leaves the one-time bootstrap in
+        # place.  Reuse it for provisioning but return the clean normal value
+        # so finalization removes the shell override.
+        return original[:-len(suffix)].decode("ascii")
+    set_bootargs(nand, original + suffix)
     return original.decode("ascii")
 
 
@@ -76,18 +90,16 @@ def report(stage: str) -> None:
     print(f"[XZemu] {stage}", flush=True)
 
 
-def display_bootargs(original: str) -> str:
-    """Return the verified U-Boot bootstrap used by the working GUI runtime.
+def normal_bootargs(original: str) -> str:
+    """Restore the original normal boot path after guest provisioning.
 
-    The original environment is retained verbatim except for the two explicit
-    diagnostic boot arguments.  ``rdinit=/bin/sh`` gives serial_relay.py one
-    initramfs shell prompt in which it sets the process-local DirectFB fallback
-    before resuming the unmodified Pioneer ``/init``.
+    The XZemu DirectFB fallback is installed in the provisioned PDJ startup
+    script, so normal RBP startup no longer relies on a serial-injected
+    environment or ``rdinit=/bin/sh``.
     """
     if "rdinit=" in original:
         raise ValueError("original bootargs unexpectedly already contain rdinit")
-    suffix = " keep_bootcon rdinit=/bin/sh"
-    return original if original.endswith(suffix) else original + suffix
+    return original
 
 
 def connect(path: Path, timeout: float) -> socket.socket:
@@ -129,12 +141,33 @@ def send(channel: socket.socket, script: str) -> None:
         time.sleep(0.35)
 
 
+def run_script(channel: socket.socket, script: str, marker: str, output: bytearray,
+               timeout: float, serial_log: Path) -> None:
+    """Run one complete guest script and accept only its explicit success mark.
+
+    Typing a multiline shell fragment line-by-line can leave BusyBox at a
+    continuation prompt if a serial character is delayed.  The old marker
+    search could then mistake echoed input for completed work.  A compact
+    base64 payload gives the guest one ordinary shell command and preserves
+    every quote in the actual provisioning script.
+    """
+    encoded = base64.b64encode(script.strip().encode("ascii")).decode("ascii")
+    command = (f"echo {encoded} | base64 -d >/tmp/xzemu-provision.sh; "
+               f"/bin/sh /tmp/xzemu-provision.sh; rc=$?; "
+               f"echo {marker}:$rc")
+    send(channel, command)
+    if not wait_for(channel, output, f"{marker}:0".encode(), timeout, serial_log):
+        raise TimeoutError(f"guest script failed or timed out: {marker}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--qemu", required=True, type=Path)
     parser.add_argument("--runtime", required=True, type=Path)
     parser.add_argument("--display-bootstrap", choices=("on", "off"), default="off",
                         help="retain the validated initramfs/DirectFB handoff in U-Boot ENV")
+    parser.add_argument("--headless-dev", action="store_true",
+                        help="developer-only: suppress the Cocoa provisioning window")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     nand, firmware, ready = runtime / "nand.bin", runtime / "firmware", runtime / "ready.json"
@@ -142,19 +175,27 @@ def main() -> int:
         return 0
     if not args.qemu.is_file() or not nand.is_file():
         raise SystemExit("QEMU or initialized NAND missing")
-    for _, label, _ in VOLUMES:
+    for _, label in VOLUMES:
         if not (firmware / f"{label}.tar.gz").is_file():
             raise SystemExit(f"missing updater payload: {label}.tar.gz")
     source, serial = runtime / "provision-input", runtime / "provision.serial.sock"
     if source.exists() or serial.exists():
         raise SystemExit("interrupted provisioning artifacts exist; recreate this runtime")
     source.mkdir()
-    for _, label, _ in VOLUMES:
-        shutil.copy2(firmware / f"{label}.tar.gz", source / f"{label}.tar.gz")
+    for _, label in VOLUMES:
+        archive = firmware / f"{label}.tar.gz"
+        if not archive.is_file():
+            raise SystemExit(f"missing provision archive: {archive.name}")
+        shutil.copy2(archive, source / f"{label}.tar.gz")
     bootargs = patch_rdinit(nand)
     report("Starting temporary Pioneer provisioning boot…")
-    command = [str(args.qemu), "-M", PROVISION_MACHINE, "-smp", "4", "-m", "1024", "-monitor", "none",
-               "-nographic", "-serial", f"unix:{serial},server=on,wait=off"]
+    # Provisioning changes persistent NAND.  Keep its guest boot visible by
+    # default so a normal runtime build cannot silently perform background
+    # flash work.  Headless operation is intentionally an explicit developer
+    # switch for automated diagnostics only.
+    command = [str(args.qemu), "-M", PROVISION_MACHINE, "-smp", "4", "-m", "1024", "-monitor", "none"]
+    command.extend(["-nographic"] if args.headless_dev else ["-display", "cocoa"])
+    command.extend(["-serial", f"unix:{serial},server=on,wait=off"])
     command.extend(["-serial", "null"] * 4)
     command.extend(["-device", f"loader,file={firmware / 'u-boot.bin.nand'},addr=0x17800000,cpu-num=0,force-raw=on",
                     "-global", f"imx6-gpmi-reset.virtual-nand={nand}",
@@ -193,7 +234,7 @@ chmod -R ug+wr /mnt/flash
 exec /sbin/switch_root -c /dev/console /mnt/flash /bin/sh
 """)
                 time.sleep(3)
-                send(channel, """
+                run_script(channel, """
 stty -echo
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc || true
@@ -203,35 +244,30 @@ sleep 2
 mkdir -p /mnt/usb /tmp/xz-seed /tmp/xz-work
 mount -t vfat /dev/sda /mnt/usb || mount -t vfat /dev/sda1 /mnt/usb
 mount -t tmpfs -o size=210m tmpfs /tmp
-echo __XDJ_FACTORY_ROOT_READY__
-""")
-                if not wait_for(channel, transcript, b"__XDJ_FACTORY_ROOT_READY__", 150, serial_log):
-                    raise TimeoutError("guest rootfs preparation failed")
-                for mtd, label, lebs in VOLUMES:
+""", "__XDJ_FACTORY_ROOT_READY__", transcript, 150, serial_log)
+                for mtd, label in VOLUMES:
                     report(f"Creating {label} storage…")
                     marker = f"__XDJ_FACTORY_{label.upper()}_DONE__"
-                    send(channel, f"""
+                    run_script(channel, f"""
 rm -rf /tmp/xz-seed /tmp/xz-work
 mkdir -p /tmp/xz-seed /tmp/xz-work
 tar zxf /mnt/usb/{label}.tar.gz -C /tmp/xz-seed
 ubiformat /dev/mtd{mtd} -y
 ubiattach /dev/ubi_ctrl -m {mtd} -d {mtd} -O 2048
 ubimkvol /dev/ubi{mtd} -N {label} -m
-mkfs.ubifs -r /tmp/xz-seed -m 2048 -e 126976 -c {lebs} -o /tmp/xz-work/{label}.ubifs
+lebs=$(cat /sys/class/ubi/ubi{mtd}_0/reserved_ebs)
+test $lebs -gt 0
+mkfs.ubifs -r /tmp/xz-seed -m 2048 -e 126976 -c $lebs -o /tmp/xz-work/{label}.ubifs
 ubiupdatevol /dev/ubi{mtd}_0 /tmp/xz-work/{label}.ubifs
 mount -t ubifs ubi{mtd}:{label} /tmp/xz-work
 test -n "$(find /tmp/xz-work -type f -print | head -n 1)"
 umount /tmp/xz-work
-echo {marker}
-""")
-                    if not wait_for(channel, transcript, marker.encode(), 420, serial_log):
-                        raise TimeoutError(f"{label} provisioning failed")
+""", marker, transcript, 420, serial_log)
                 report("Finalizing runtime…")
-                final_bootargs = (display_bootargs(bootargs)
-                                  if args.display_bootstrap == "on" else bootargs)
-                send(channel, "fw_setenv bootargs_base '" + final_bootargs + "'\necho __XDJ_FACTORY_READY__")
-                if not wait_for(channel, transcript, b"__XDJ_FACTORY_READY__", 120, serial_log):
-                    raise TimeoutError("bootargs restoration failed")
+                final_bootargs = normal_bootargs(bootargs)
+                run_script(channel, ("fw_setenv bootargs_base '" + final_bootargs + "'\n"
+                                     "fw_setenv boot_type normal"),
+                           "__XDJ_FACTORY_READY__", transcript, 120, serial_log)
     finally:
         if process and process.poll() is None:
             process.terminate()
@@ -252,8 +288,9 @@ echo {marker}
     if b"__XDJ_FACTORY_READY__" not in transcript:
         raise SystemExit("provisioning failed; inspect runtime/provision*.log")
     ready.write_text(json.dumps({"schema": "xdj-xz-release-runtime/1",
-                                 "volumes": [label for _, label, _ in VOLUMES],
-                                 "display_bootstrap": args.display_bootstrap == "on"},
+                                 "volumes": [label for _, label in VOLUMES],
+                                 "display_bootstrap": args.display_bootstrap == "on",
+                                 "provision_display": "headless-dev" if args.headless_dev else "cocoa"},
                                 indent=2) + "\n")
     return 0
 
